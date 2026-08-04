@@ -191,11 +191,24 @@ class TeleData:
     right_ctrl_thumbstick: bool = False    # True if thumbstick button is pressed
     right_ctrl_thumbstickValue: np.ndarray = field(default_factory=lambda: np.zeros(2)) # 2D vector (x, y), normalized
 
+    # XR transport health. The control loop must not use pose arrays unless
+    # tracking_ready is True; otherwise they may be initial or stale samples.
+    tracking_ready: bool = False
+    tracking_reason: str = "not initialized"
+    active_session_count: int = 0
+    camera_event_age_s: float = float("inf")
+    motion_event_age_s: float = float("inf")
+    camera_event_count: int = 0
+    motion_event_count: int = 0
+    event_error_count: int = 0
+
 
 class TeleVuerWrapper:
     def __init__(self, use_hand_tracking: bool, binocular: bool=True, img_shape: tuple=(480, 1280), display_fps: float=30.0,
                        display_mode: Literal["immersive", "pass-through", "ego"]="immersive", zmq: bool=False, webrtc: bool=False, webrtc_url: str=None, 
-                       cert_file: str=None, key_file: str=None, return_hand_rot_data: bool=False):
+                       cert_file: str=None, key_file: str=None, return_hand_rot_data: bool=False,
+                       tracking_timeout_s: float=None, camera_tracking_timeout_s: float=0.6,
+                       motion_tracking_timeout_s: float=0.3, jpeg_quality: int=80):
         """
         TeleVuerWrapper is a wrapper for the TeleVuer class, which handles XR device's data suit for robot control.
         It initializes the TeleVuer instance with the specified parameters and provides a method to get motion state data.
@@ -235,9 +248,19 @@ class TeleVuerWrapper:
         """
         self.use_hand_tracking = use_hand_tracking
         self.return_hand_rot_data = return_hand_rot_data
+        # Keep the old shared timeout argument for callers outside this repository.
+        if tracking_timeout_s is not None:
+            camera_tracking_timeout_s = tracking_timeout_s
+            motion_tracking_timeout_s = tracking_timeout_s
+        if camera_tracking_timeout_s <= 0.0:
+            raise ValueError("camera_tracking_timeout_s must be positive")
+        if motion_tracking_timeout_s <= 0.0:
+            raise ValueError("motion_tracking_timeout_s must be positive")
+        self.camera_tracking_timeout_s = camera_tracking_timeout_s
+        self.motion_tracking_timeout_s = motion_tracking_timeout_s
         self.tvuer = TeleVuer(use_hand_tracking=use_hand_tracking, binocular=binocular, img_shape=img_shape, display_fps=display_fps,
                               display_mode=display_mode, zmq=zmq, webrtc=webrtc, webrtc_url=webrtc_url, 
-                              cert_file=cert_file, key_file=key_file)
+                              cert_file=cert_file, key_file=key_file, jpeg_quality=jpeg_quality)
         
     def get_tele_data(self):
         """
@@ -256,6 +279,11 @@ class TeleVuerWrapper:
         # │───────────────────────────────────│─────────────────────│
         # │           source frame            │    target frame     │
         # └───────────────────────────────────┴─────────────────────┘
+
+        tracking_status = self.tvuer.get_tracking_status(
+            camera_timeout_s=self.camera_tracking_timeout_s,
+            motion_timeout_s=self.motion_tracking_timeout_s,
+        )
 
         # TeleVuer (Vuer) obtains all raw data under the (basis) OpenXR Convention.
         Bxr_world_head, head_pose_is_valid = safe_mat_update(CONST_HEAD_POSE, self.tvuer.head_pose)
@@ -379,6 +407,7 @@ class TeleVuerWrapper:
                 right_hand_pinchValue=self.tvuer.right_hand_pinchValue * 100.0,
                 right_hand_squeeze=self.tvuer.right_hand_squeeze,
                 right_hand_squeezeValue=self.tvuer.right_hand_squeezeValue,
+                **tracking_status,
             )
         # controller tracking
         else:
@@ -429,6 +458,7 @@ class TeleVuerWrapper:
                 right_ctrl_bButton=self.tvuer.right_ctrl_bButton,
                 right_ctrl_thumbstick=self.tvuer.right_ctrl_thumbstick,
                 right_ctrl_thumbstickValue=self.tvuer.right_ctrl_thumbstickValue,
+                **tracking_status,
             )
         
     def render_to_xr(self, img):
